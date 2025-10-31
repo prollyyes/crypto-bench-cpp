@@ -1,0 +1,53 @@
+# Build directories and CMake outputs
+/build/
+/CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+install_manifest.txt
+Testing/
+
+# Compiled objects and libraries
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.dll
+*.out
+*.exe
+*.pch
+
+# IDE and editor artefacts
+.vscode/
+.idea/
+*.swp
+*.swo
+*.tmp
+*.lock
+.DS_Store
+*.code-workspace
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Generated data and secrets
+master.key
+data/*.bin
+data/*.dat
+
+# Benchmark outputs
+results/*.csv
+results/plots/
+
+# LaTeX auxiliary files (keep report.pdf tracked)
+*.aux
+*.log
+*.out
+*.synctex.gz
+*.toc
+*.lof
+*.lot
+*.bbl
+*.blg

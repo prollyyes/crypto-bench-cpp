@@ -1,0 +1,256 @@
+\documentclass[10pt,letterpaper]{article}
+
+% Standard package includes
+\usepackage{libertinus}
+\usepackage{latexsym}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{inconsolata}
+\usepackage{graphicx}
+\usepackage{multicol}
+\usepackage{float}
+\usepackage{listings}
+\usepackage{xcolor}
+
+% Charts + nice tables
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{booktabs}
+
+% Hyperlinks
+\usepackage{hyperref}
+\hypersetup{
+    colorlinks=true,
+    linkcolor=black,
+    urlcolor=blue,
+    citecolor=black
+}
+
+% Page margins - FLAIRS specifications
+\usepackage[
+    letterpaper,
+    top=0.75in,
+    bottom=1.25in,
+    left=0.75in,
+    right=0.75in,
+    columnsep=0.375in
+]{geometry}
+
+% Title formatting
+\usepackage{titlesec}
+\titleformat{\section}
+  {\normalfont\fontsize{12}{15}\bfseries\centering}{\thesection}{1em}{}
+\titleformat{\subsection}
+  {\normalfont\fontsize{11}{13}\bfseries\raggedright}{\thesubsection}{1em}{}
+\titleformat{\subsubsection}
+  {\normalfont\fontsize{10}{12}\bfseries\raggedright}{\thesubsubsection}{1em}{}
+
+% Adjust spacing
+\titlespacing*{\section}{0pt}{12pt plus 2pt minus 2pt}{3pt plus 2pt minus 2pt}
+\titlespacing*{\subsection}{0pt}{12pt plus 2pt minus 2pt}{3pt plus 2pt minus 2pt}
+\titlespacing*{\subsubsection}{0pt}{6pt plus 2pt minus 2pt}{0pt plus 2pt minus 2pt}
+
+% Abstract formatting
+\renewenvironment{abstract}
+{%
+  \begin{center}%
+  \bfseries\abstractname\vspace{-.5em}\vspace{0pt}%
+  \end{center}%
+  \list{}{%
+    \setlength{\leftmargin}{10pt}%
+    \setlength{\rightmargin}{\leftmargin}%
+  }%
+  \item\relax\fontsize{9}{10}\selectfont%
+}
+{\endlist}
+
+% Paragraph settings
+\setlength{\parindent}{10pt}
+
+% Better text spacing - balanced approach
+\tolerance=500
+\emergencystretch=2em
+\hyphenpenalty=1000
+\hbadness=2000
+
+% Title and author
+\title{\fontsize{14}{18}\selectfont\bfseries Benchmarking Authenticated Encryption Workflows in OpenSSL}
+
+\author{
+  \fontsize{12}{15}\selectfont\bfseries Edoardo Simonetti Spallotta\\
+  \fontsize{9}{12}\selectfont\normalfont
+  Student ID: 2077561\\
+  Sapienza University of Rome / ECSAI\\
+  \texttt{simonettispallotta.2077561@studenti.uniroma1.it}
+}
+
+\date{}
+
+% Copyright notice
+\usepackage{fancyhdr}
+\fancypagestyle{firstpage}{%
+  \fancyhf{}
+  \renewcommand{\headrulewidth}{0pt}
+  \fancyfoot[L]{\fontsize{8}{10}\selectfont Copyright \the\year\ by the authors. All rights reserved.}
+}
+
+\begin{document}
+
+\thispagestyle{firstpage}
+\maketitle
+
+\begin{abstract}
+This report documents the design and evaluation of a C++ benchmarking harness that measures four authenticated encryption workflows built on top of OpenSSL: AES-128-CTR combined with HMAC-SHA256, ChaCha20 with HMAC-SHA256, AES-128-GCM, and a ChaCha20-Poly1305 construction. The tooling derives all working keys from a single master secret via HKDF, generates reproducible test material, automatically verifies ciphertext integrity, and logs timing measurements for later analysis.\footnote{Source code, raw benchmarks, and plotting scripts accompany this submission in the \texttt{crypto-bench-cpp} project directory.} Particular attention is paid to ChaCha20-Poly1305, for which I implemented the Poly1305 authenticator manually following RFC~7539 because the expected \texttt{mac.h} convenience wrappers were unavailable on my build of OpenSSL for macOS.
+
+Benchmarks were conducted on macOS 15 (Darwin~24.6) running on Apple Silicon (arm64) and compiled with Apple Clang~17. Each scheme encrypts and authenticates a 10~MiB random dataset over ten consecutive runs, timing the complete encrypt-then-decrypt round trip using \texttt{std::chrono::steady\_clock}. The resulting averages, dispersions, and throughput figures show that hardware-accelerated AES-GCM significantly outperforms the other candidates, while the hand-rolled ChaCha20-Poly1305 lags because of its software-only Poly1305 path. The discussion connects these findings to implementation decisions and highlights the engineering trade-offs that arise when combining classical and modern authenticated encryption techniques.
+\end{abstract}
+
+\begin{multicols}{2}
+
+\section{Introduction}
+Authenticated encryption has become the baseline for safeguarding modern applications, yet practical deployments often mix legacy primitives with newer AEAD constructions. The availability of rich cryptographic toolkits such as OpenSSL makes it tempting to rely on defaults, but real systems must balance performance, ease of integration, and confidence in correctness. I therefore built a dedicated benchmarking tool to measure the end-to-end cost of four representative workflows that span both classical encrypt-then-MAC compositions and integrated AEAD schemes.
+
+The objectives are twofold: quantify performance on Apple Silicon using OpenSSL's EVP layer, and exercise the complete implementation pipeline that a production service would require, from key derivation to ciphertext verification. The codebase additionally serves as a curated example of how to structure reusable cryptographic modules in modern C++.
+
+\section{Project Overview}
+\subsection{Objectives and Scope}
+The project measures the cost of processing a 10~MiB payload under four schemes:
+\begin{itemize}
+    \item AES-128-CTR paired with HMAC-SHA256 (encrypt-then-MAC).
+    \item ChaCha20 paired with HMAC-SHA256 (encrypt-then-MAC).
+    \item AES-128-GCM (AEAD).
+    \item ChaCha20-Poly1305 (AEAD).
+\end{itemize}
+Each experiment performs a full encryption followed immediately by decryption to ensure correctness, logging the combined latency. The harness repeats the experiment ten times to capture variability.
+
+\subsection{Source Layout}
+The repository separates responsibilities into focused translation units. \texttt{src/generate\_testfile.cpp} produces random binary fixtures using \texttt{/dev/urandom}. \texttt{include/key\_derivation.hpp} and its companion source implement HKDF-SHA256 to expand a 32-byte master key into the working keys required by the benchmarked schemes. Encrypt-then-MAC pipelines live in \texttt{src/encrypt\_then\_mac.cpp}, AEAD logic in \texttt{src/encrypt\_aead.cpp}, and the timing harness in \texttt{src/bench\_runner.cpp}. Lightweight regression tests in \texttt{tests/} exercise key derivation and both encrypt-then-MAC workflows to guard against regressions while iterating on the code.
+
+\section{Implementation Highlights}
+\subsection{Key and Test Material Management}
+Key handling follows RFC~5869: the harness first attempts to load a cached master secret, generating and persisting a fresh 32-byte value when none exists. HKDF ``info'' strings differentiate the derived keys so that AES-CTR, ChaCha20, HMAC, AES-GCM, and ChaCha20-Poly1305 each receive domain-separated material. This design makes it straightforward to add additional schemes without rethinking entropy distribution.
+
+The data plane uses a 10~MiB binary file produced by \texttt{generate\_testfile}, which reads directly from the operating system's CSPRNG to avoid biasing the benchmarks with compressible patterns. The file size can be overridden from the command line, enabling future campaigns with larger payloads or micro-benchmarks.
+
+\subsection{Authenticated Encryption Pipelines}
+The encrypt-then-MAC variants rely on OpenSSL's EVP interface for symmetric encryption paired with a straightforward HMAC-SHA256 implementation. Ciphertexts are authenticated over the concatenation of nonce and ciphertext, mirroring conventional protocol practice.
+
+AES-128-GCM leverages OpenSSL's built-in AEAD support, which benefits from hardware acceleration on Apple Silicon. The ChaCha20-Poly1305 path is more involved: the EVP API provides the ChaCha20 stream cipher but my toolchain does not expose the higher-level Poly1305 routines in \texttt{mac.h}. To keep the implementation portable, I reimplemented Poly1305 from scratch by following RFC~7539, including key clamping, 130-bit accumulation with 26-bit limbs, and constant-time tag comparison. This manual path is correct and portable, yet it forgoes architecture-specific optimisations, a factor that appears clearly in the collected timings.
+
+\section{Benchmark Methodology}
+\subsection{Execution Flow}
+The timing harness orchestrates the following steps for each scheme:
+\begin{enumerate}
+    \item Read the reference plaintext into memory.
+    \item Derive working keys through HKDF-SHA256.
+    \item Run encryption and immediate decryption inside a single timed scope.
+    \item Assert that the recovered plaintext matches the original input; any mismatch is recorded as an authentication failure.
+    \item Append the timestamped duration to \texttt{results/\\benchmark\_results.csv}.
+\end{enumerate}
+Timing uses \texttt{std::chrono::steady\_clock} to avoid wall-clock adjustments. A CSV flush after every run sacrifices a small amount of performance to guarantee that partial runs are preserved if the program exits unexpectedly.
+
+\subsection{Environment and Toolchain}
+Benchmarks were compiled with Apple Clang~17.0.0 against the system-provided OpenSSL libraries and executed on macOS~15.0 (Darwin~24.6) running on Apple Silicon (arm64). The machine's AES instructions are exposed through the EVP layer, making the AES-128-GCM results representative for hardware-assisted deployments. In contrast, the ChaCha20-Poly1305 numbers reflect a software-only Poly1305 implementation.
+
+\section{Results}
+Table~\ref{tab:summary} summarises the latency statistics and derived throughput for the 10~MiB workload.
+
+\begin{table}[H]
+\centering
+\fontsize{8}{10}\selectfont
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+\textbf{Scheme} & \textbf{Mean (s)} & \textbf{Std Dev (s)} & \textbf{Throughput (MB/s)} \\
+\midrule
+AES-128-CTR+HMAC & 0.01452 & 0.00540 & 688.86 \\
+ChaCha20+HMAC & 0.01795 & 0.00030 & 557.16 \\
+AES-128-GCM & 0.00430 & 0.00018 & 2326.83 \\
+ChaCha20-Poly1305 & 0.03567 & 0.00063 & 280.36 \\
+\bottomrule
+\end{tabular}
+\caption{Summary statistics over ten runs for a 10~MiB plaintext. Throughput is calculated as payload size divided by mean time.}
+\label{tab:summary}
+\end{table}
+
+AES-128-GCM is the clear winner on this platform: the combination of dedicated hardware and tight OpenSSL integration keeps execution around 4.3~ms per encrypt-decrypt cycle. AES-128-CTR with HMAC-SHA256 averages 14.5~ms but shows a pronounced first-run penalty created by key schedule priming and cache warm-up. ChaCha20 with HMAC-SHA256 delivers stable timings just below 18~ms with minimal dispersion. ChaCha20-Poly1305 remains the slowest, averaging 35.7~ms; the bulk of that overhead is attributable to the pure C++ Poly1305 routine that processes data in 16-byte blocks without vectorisation.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\columnwidth]{results/plots/plot_all_runs.png}
+\caption{Per-run execution time for each scheme on the 10~MiB workload. The first AES-CTR+HMAC iteration incurs a noticeable cold-start overhead before converging with later runs.}
+\label{fig:all-runs}
+\end{figure}
+
+Figure~\ref{fig:all-runs} visualises the raw sequences across the ten runs. Only AES-128-CTR+HMAC exhibits large variance, reinforcing the decision to collect multiple samples instead of relying on a single measurement.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\columnwidth]{results/plots/plot_mean_std.png}
+\caption{Average execution time with one standard deviation. Hardware-accelerated AES-128-GCM stands apart both in speed and stability.}
+\label{fig:mean-std}
+\end{figure}
+
+Figure~\ref{fig:mean-std} emphasises the gap between AES-128-GCM and the other schemes. The small standard deviation confirms consistent behaviour, while the sizeable deviation for AES-128-CTR+HMAC reflects the warm-up cost visible in the raw series.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\columnwidth]{results/plots/plot_distribution.png}
+\caption{Distribution of execution times. ChaCha20-based workflows cluster tightly, whereas AES-128-CTR+HMAC shows a longer tail caused by the early runs.}
+\label{fig:distribution}
+\end{figure}
+
+Figure \ref{fig:distribution} compares the empirical distributions. ChaCha20+HMAC and ChaCha20-Poly1305 both produce narrow violin plots, proving that their steady-state execution is highly repeatable. The AES-128-CTR+HMAC tail again highlights the impact of cache priming on the first iteration.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\columnwidth]{results/plots/plot_throughput.png}
+\caption{Throughput (MiB/s) derived from the timing results. AES-128-GCM leverages hardware acceleration, outpacing the software-only Poly1305 path by an order of magnitude.}
+\label{fig:throughput}
+\end{figure}
+
+Figure~\ref{fig:throughput} recasts the findings as throughput. AES-128-GCM exceeds 2300~MB/s, ChaCha20+HMAC sustains roughly 557~MB/s, and the Poly1305 bottleneck limits ChaCha20-Poly1305 to about 280~MB/s.
+
+\section{Discussion}
+The measurements confirm that Apple Silicon strongly favours AES-GCM when OpenSSL can negotiate hardware support. AES-CTR with HMAC remains competitive in steady state but suffers from incremental costs that make it less attractive for short-lived processes. ChaCha20+HMAC offers predictable execution independent of hardware acceleration, which is valuable for cross-platform deployments. The ChaCha20-Poly1305 figures underline the importance of using optimised Poly1305 code: a hand-written reference implementation is adequate for correctness testing but not for high-throughput services. Integrating an optimised assembly path or linking against OpenSSL's internal Poly1305 routines would likely close much of this gap.
+
+The automated tests in \texttt{tests/} validate key derivation and encrypt-then-MAC correctness, and the harness itself guards against silent corruption by verifying every ciphertext before logging a run. The absence of authentication failures across all runs provides additional confidence in the implementation.
+
+\section{Conclusion}
+This project delivers a reusable benchmarking environment for authenticated encryption workflows and exposes the performance implications of different composition strategies. Hardware-backed AES-GCM is the obvious choice on Apple Silicon when throughput matters, while ChaCha20+HMAC remains a portable alternative with steady performance. The manual Poly1305 implementation fulfilled the project's portability goal in the absence of \texttt{mac.h}, but the results highlight the need for future work on optimised finite-field arithmetic or on integrating OpenSSL's internal Poly1305 primitives. Expanding the harness to support associated data, varying message sizes, and multi-threaded workloads would provide an even richer understanding of authenticated encryption in practice.
+
+\end{multicols}
+
+\appendix
+
+\section{Code Listings}
+\lstset{language=C++, basicstyle=\ttfamily\footnotesize, breaklines=true, columns=fullflexible}
+
+\subsection{HKDF-SHA256 Key Ladder}
+\lstinputlisting[firstline=60,lastline=143]{src/key_derivation.cpp}
+
+\subsection{Poly1305 Authenticator}
+\lstinputlisting[firstline=21,lastline=163]{src/poly1305.cpp}
+
+\subsection{Benchmark Harness}
+\lstinputlisting[firstline=22,lastline=138]{src/bench_runner.cpp}
+
+\section*{References}
+
+\begin{enumerate}
+    \item Krawczyk, H., \& Eronen, P. (2010). \textit{HMAC-based Extract-and-Expand Key Derivation Function (HKDF)} (RFC~5869). Internet Engineering Task Force. \\
+    Available at: \href{https://doi.org/10.17487/RFC5869}{\texttt{https://doi.org/10.17487/RFC5869}}
+    
+    \item Dworkin, M. (2001). \textit{Advanced Encryption Standard (AES)}. Federal Information Processing Standards Publication 197. National Institute of Standards and Technology. \\
+    Available at: \href{https://doi.org/10.6028/NIST.FIPS.197}{\texttt{https://doi.org/10.6028/NIST.FIPS.197}}
+    
+    \item Nir, Y., \& Langley, A. (2015). \textit{ChaCha20 and Poly1305 for IETF Protocols} (RFC~7539). Internet Engineering Task Force. \\
+    Available at: \href{https://doi.org/10.17487/RFC7539}{\texttt{https://doi.org/10.17487/RFC7539}}
+    
+    \item OpenSSL Software Foundation. (2025). \textit{OpenSSL Cryptography and SSL/TLS Toolkit}. \\
+    Available at: \href{https://www.openssl.org/}{\texttt{https://www.openssl.org/}}
+    
+    \item Apple Inc. (2024). \textit{Clang Compiler User's Manual}. \\
+    Available at: \href{https://clang.llvm.org/docs/UsersManual.html}{\texttt{https://clang.llvm.org/docs/UsersManual.html}}
+\end{enumerate}
+
+\end{document}
