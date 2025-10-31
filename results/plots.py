@@ -1,147 +1,193 @@
 #!/usr/bin/env python3
 """
-Plot cryptographic benchmark results (10 MB file benchmarks).
+Generate publication-ready PNG plots for the benchmark report.
 
-Generates:
-1. All runs (per scheme, scatter + line)
-2. Average time with standard deviation bars
-3. Distribution comparison (violin + boxplot overlay)
+The script reads results/benchmark_results.csv and produces four figures:
+  - plot_all_runs.png        (per-run timings for each payload size)
+  - plot_mean_std.png        (mean latency with standard deviation)
+  - plot_distribution.png    (per-run scatter distributions)
+  - plot_throughput.png      (mean throughput with standard deviation)
 """
 
+from __future__ import annotations
+
 import argparse
+from pathlib import Path
+
+import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import seaborn as sns
-import numpy as np
-from pathlib import Path
 
-parser = argparse.ArgumentParser(description="Plot cryptographic benchmark results (10 MB file benchmarks).")
-parser.add_argument("input", help="Input CSV file with benchmark results")
-parser.add_argument("-o", "--output", default="plots", help="Output directory for plots (default: plots)")
-args = parser.parse_args()
 
-OUTPUT_DIR = Path(args.output)
-OUTPUT_DIR.mkdir(exist_ok=True)
-sns.set_theme(style="whitegrid", context="talk")
+def load_data(csv_path: Path) -> pd.DataFrame:
+    df = pd.read_csv(csv_path)
+    required = {"file_label", "scheme", "run", "seconds", "file_bytes"}
+    missing = required.difference(df.columns)
+    if missing:
+        raise ValueError(f"CSV is missing required columns: {', '.join(sorted(missing))}")
+    df["file_label"] = df["file_label"].astype(str)
+    df["scheme"] = df["scheme"].astype(str)
+    df["run"] = df["run"].astype(int)
+    df["seconds"] = df["seconds"].astype(float)
+    df["throughput_MBps"] = (df["file_bytes"] / (1024 * 1024)) / df["seconds"]
+    return df
 
-# === LOAD DATA ===
-df = pd.read_csv(args.input)
 
-# Validate columns
-required_cols = {"scheme", "run", "seconds", "file_bytes"}
-if not required_cols.issubset(df.columns):
-    raise ValueError(f"CSV must contain columns: {required_cols}")
+def plot_all_runs(df: pd.DataFrame, order_files, order_schemes, colors, out_path: Path) -> None:
+    fig, axes = plt.subplots(2, 2, figsize=(12, 8), sharex=False, sharey=False)
+    axes = axes.flatten()
 
-# === PREPROCESS ===
-df["scheme"] = df["scheme"].astype(str)
-df["run"] = df["run"].astype(int)
-df["seconds"] = df["seconds"].astype(float)
+    for ax, file_label in zip(axes, order_files):
+        subset = df[df["file_label"] == file_label]
+        for scheme in order_schemes:
+            series = subset[subset["scheme"] == scheme].sort_values("run")
+            if series.empty:
+                continue
+            ax.plot(
+                series["run"],
+                series["seconds"],
+                marker="o",
+                markersize=4,
+                linewidth=1.5,
+                color=colors[scheme],
+                label=scheme,
+            )
+        ax.set_title(file_label)
+        ax.set_xlabel("Run")
+        ax.set_ylabel("Time (s)")
+        ax.grid(True, linestyle="--", linewidth=0.5, alpha=0.5)
+        ax.margins(x=0.05)
 
-# Summary statistics
-summary = (
-    df.groupby("scheme")["seconds"]
-    .agg(["mean", "std", "min", "max"])
-    .reset_index()
-    .sort_values("mean")
-)
-summary["std"] = summary["std"].fillna(0)
-print("=== Summary statistics (seconds) ===")
-print(summary.to_string(index=False))
-print()
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="lower center", ncol=len(order_schemes), frameon=False, fontsize=10)
+    fig.tight_layout(rect=[0, 0.08, 1, 1])
+    fig.savefig(out_path, dpi=300, bbox_inches="tight")
+    plt.close(fig)
 
-# === PLOT 1: All runs per scheme ===
-plt.figure(figsize=(10, 6))
-sns.lineplot(data=df, x="run", y="seconds", hue="scheme", marker="o", lw=2)
-plt.title("Encryption time per run (file size: 10 MB)")
-plt.xlabel("Run number")
-plt.ylabel("Execution time (seconds)")
-plt.legend(title="Scheme", loc="upper right")
-plt.tight_layout()
-plt.savefig(OUTPUT_DIR / "plot_all_runs.png", dpi=300)
-plt.close()
 
-# === PLOT 2: Mean + Standard Deviation ===
-plt.figure(figsize=(10, 6))
+def plot_bar_chart(stats_df: pd.DataFrame, value_col: str, ylabel: str, order_files, order_schemes,
+                   colors, out_path: Path) -> None:
+    fig, ax = plt.subplots(figsize=(10, 5))
+    width = 0.18
+    x = np.arange(len(order_files))
 
-# Use seaborn's barplot with pre-aggregated data correctly
-sns.barplot(
-    data=summary,
-    x="scheme",
-    y="mean",
-    hue="scheme",      # avoids the FutureWarning about palette
-    errorbar=None,     # disable seaborn's internal errorbars
-    ci=None,
-    palette="muted",
-    legend=False
-)
+    for idx, scheme in enumerate(order_schemes):
+        rows = stats_df[stats_df["scheme"] == scheme].set_index("file_label").reindex(order_files)
+        means = rows["mean"]
+        stds = rows["std"].fillna(0.0)
+        positions = x + (idx - (len(order_schemes) - 1) / 2) * width
+        ax.bar(
+            positions,
+            means,
+            width=width,
+            color=colors[scheme],
+            edgecolor="black",
+            linewidth=0.6,
+            label=scheme,
+            yerr=stds,
+            capsize=4,
+            error_kw={"elinewidth": 1.0, "alpha": 0.9},
+        )
 
-# Manually add error bars
-plt.errorbar(
-    x=np.arange(len(summary)),
-    y=summary["mean"],
-    yerr=summary["std"],
-    fmt='none',
-    ecolor='black',
-    capsize=5,
-    elinewidth=1.2
-)
+    ax.set_xticks(x)
+    ax.set_xticklabels(order_files)
+    ax.set_xlabel("File size")
+    ax.set_ylabel(ylabel)
+    ax.legend(loc="upper left", frameon=False, fontsize=10)
+    ax.grid(True, axis="y", linestyle="--", linewidth=0.5, alpha=0.5)
+    ax.margins(x=0.02)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=300, bbox_inches="tight")
+    plt.close(fig)
 
-plt.title("Mean encryption time ± standard deviation (10 MB file)")
-plt.xlabel("Scheme")
-plt.ylabel("Time (seconds)")
-plt.xticks(np.arange(len(summary)), summary["scheme"], rotation=20)
-for i, row in summary.iterrows():
-    plt.text(i, row["mean"] + row["std"] + 0.0005, f"{row['mean']:.4f}s", ha="center", fontsize=10)
-plt.tight_layout()
-plt.savefig(OUTPUT_DIR / "plot_mean_std.png", dpi=300)
-plt.close()
 
-# === PLOT 3: Distribution plot ===
-plt.figure(figsize=(10, 6))
-sns.violinplot(data=df, x="scheme", y="seconds", inner=None, palette="pastel", cut=0)
-sns.boxplot(data=df, x="scheme", y="seconds", width=0.2, showcaps=True, boxprops={"zorder": 2}, showfliers=True)
-plt.title("Execution time distribution (10 MB file)")
-plt.xlabel("Scheme")
-plt.ylabel("Time (seconds)")
-plt.xticks(rotation=20)
-plt.tight_layout()
-plt.savefig(OUTPUT_DIR / "plot_distribution.png", dpi=300)
-plt.close()
+def plot_distribution(df: pd.DataFrame, order_files, order_schemes, colors, out_path: Path) -> None:
+    fig, axes = plt.subplots(2, 2, figsize=(12, 8), sharex=False, sharey=False)
+    axes = axes.flatten()
+    offsets = np.linspace(-0.25, 0.25, len(order_schemes))
 
-# === OPTIONAL: Speed comparison (throughput MB/s) ===
-df["throughput_MBps"] = (df["file_bytes"] / (1024 * 1024)) / df["seconds"]
-throughput = df.groupby("scheme")["throughput_MBps"].agg(["mean", "std"])
-print("=== Throughput (MB/s) ===")
-print(throughput.to_string())
+    for ax, file_label in zip(axes, order_files):
+        subset = df[df["file_label"] == file_label]
+        for scheme, offset in zip(order_schemes, offsets):
+            samples = subset[subset["scheme"] == scheme]["seconds"]
+            if samples.empty:
+                continue
+            x_positions = np.full_like(samples.values, order_schemes.index(scheme), dtype=float) + offset
+            ax.scatter(
+                x_positions,
+                samples.values,
+                color=colors[scheme],
+                edgecolors="black",
+                linewidths=0.3,
+                alpha=0.85,
+                s=25,
+            )
 
-plt.figure(figsize=(10, 6))
-sns.barplot(
-    data=throughput.reset_index(),
-    x="scheme",
-    y="mean",
-    hue="scheme",
-    errorbar=None,
-    palette="deep",
-    legend=False
-)
+        ax.set_title(file_label)
+        ax.set_ylabel("Time (s)")
+        ax.set_xticks(range(len(order_schemes)))
+        ax.set_xticklabels(order_schemes, rotation=20)
+        ax.grid(True, linestyle="--", linewidth=0.5, alpha=0.5)
 
-# Add error bars manually
-plt.errorbar(
-    x=np.arange(len(throughput)),
-    y=throughput["mean"],
-    yerr=throughput["std"],
-    fmt='none',
-    ecolor='black',
-    capsize=5,
-    elinewidth=1.2
-)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=300, bbox_inches="tight")
+    plt.close(fig)
 
-plt.title("Mean throughput ± std (MB/s) for 10 MB file")
-plt.xlabel("Scheme")
-plt.ylabel("Throughput (MB/s)")
-plt.xticks(rotation=20)
-plt.tight_layout()
-plt.savefig(OUTPUT_DIR / "plot_throughput.png", dpi=300)
-plt.close()
 
-print(f"\n✅ Plots saved to: {OUTPUT_DIR.resolve()}")
+def compute_stats(df: pd.DataFrame, value_col: str) -> pd.DataFrame:
+    stats = (
+        df.groupby(["file_label", "scheme"])[value_col]
+        .agg(["mean", "std"])
+        .reset_index()
+    )
+    stats["std"] = stats["std"].fillna(0.0)
+    return stats
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Generate PNG plots from benchmark CSV results.")
+    parser.add_argument("input", help="Path to benchmark_results.csv")
+    parser.add_argument("-o", "--output", default="plots", help="Directory for output figures (default: plots)")
+    args = parser.parse_args()
+
+    csv_path = Path(args.input)
+    out_dir = Path(args.output)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # remove stale LaTeX snippets if present
+    for stale in out_dir.glob("plot_*.tex"):
+        stale.unlink()
+
+    df = load_data(csv_path)
+
+    order_files = ["512KB", "1MB", "10MB", "50MB"]
+    order_schemes = ["AES-128-GCM", "AES-128-CTR+HMAC", "ChaCha20+HMAC", "ChaCha20-Poly1305"]
+
+    sns.set_theme(style="whitegrid", context="talk")
+    palette = sns.color_palette("Set2", n_colors=len(order_schemes))
+    colors = dict(zip(order_schemes, palette))
+
+    plot_all_runs(df, order_files, order_schemes, colors, out_dir / "plot_all_runs.png")
+
+    latency_stats = compute_stats(df, "seconds")
+    plot_bar_chart(latency_stats, "mean", "Time (s)", order_files, order_schemes, colors, out_dir / "plot_mean_std.png")
+
+    plot_distribution(df, order_files, order_schemes, colors, out_dir / "plot_distribution.png")
+
+    throughput_stats = compute_stats(df, "throughput_MBps")
+    plot_bar_chart(
+        throughput_stats,
+        "mean",
+        "Throughput (MB/s)",
+        order_files,
+        order_schemes,
+        colors,
+        out_dir / "plot_throughput.png",
+    )
+
+    print("Generated PNG plots in", out_dir.resolve())
+
+
+if __name__ == "__main__":
+    main()

@@ -6,6 +6,8 @@
 #include "encrypt_then_mac.hpp"
 #include "encrypt_aead.hpp"
 
+#include <openssl/rand.h>
+
 #include <chrono>
 #include <fstream>
 #include <iostream>
@@ -44,20 +46,63 @@ static std::string now_iso() {
     return std::string(buf);
 }
 
+static void ensure_random_file(const std::string &path, std::size_t size_bytes) {
+    namespace fs = std::filesystem;
+    fs::path p(path);
+    if (p.has_parent_path()) fs::create_directories(p.parent_path());
+
+    if (fs::exists(p)) {
+        try {
+            if (fs::file_size(p) == size_bytes) return;
+        } catch (const std::exception &) {
+            // fall through and regenerate
+        }
+    }
+
+    std::vector<unsigned char> data(size_bytes);
+    if (size_bytes > 0) {
+        if (1 != RAND_bytes(data.data(), static_cast<int>(size_bytes))) {
+            throw std::runtime_error("RAND_bytes failed while generating " + path);
+        }
+    }
+
+    std::ofstream out(path, std::ios::binary);
+    if (!out) throw std::runtime_error("failed to open output file: " + path);
+    if (!data.empty()) {
+        out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    }
+    if (!out) throw std::runtime_error("failed to write random data to: " + path);
+
+    double mb = size_bytes / (1024.0 * 1024.0);
+    std::ostringstream oss;
+    oss << "Generated random file: " << path << " (" << std::fixed << std::setprecision(2)
+        << mb << " MiB)";
+    std::cout << oss.str() << std::endl;
+}
+
 int main(int argc, char **argv) {
     try {
-        std::string infile = "data/testfile.bin";
+        std::string data_dir = "data";
         std::string master_key_path = "master.key";
         std::string out_csv = "results/benchmark_results.csv";
-        int repeats = 5;
+        int repeats = 10;
 
-        if (argc > 1) infile = argv[1];
+        if (argc > 1) data_dir = argv[1];
         if (argc > 2) repeats = std::stoi(argv[2]);
         if (argc > 3) out_csv = argv[3];
 
-        std::cout << "Reading input file: " << infile << "\n";
-        auto plaintext = read_file_bytes(infile);
-        size_t file_size = plaintext.size();
+        struct FileSpec {
+            std::string label;
+            std::string path;
+            std::size_t size_bytes;
+        };
+
+        std::vector<FileSpec> files = {
+            {"512KB", data_dir + "/payload_512kb.bin", static_cast<std::size_t>(512) * 1024},
+            {"1MB",   data_dir + "/payload_1mb.bin",   static_cast<std::size_t>(1) * 1024 * 1024},
+            {"10MB",  data_dir + "/payload_10mb.bin",  static_cast<std::size_t>(10) * 1024 * 1024},
+            {"50MB",  data_dir + "/payload_50mb.bin",  static_cast<std::size_t>(50) * 1024 * 1024}
+        };
 
         Bytes master;
         if (!load_master_key(master_key_path, master)) {
@@ -73,14 +118,14 @@ int main(int argc, char **argv) {
         DerivedKeys keys;
         if (!derive_keys(master, keys)) throw std::runtime_error("derive_keys failed");
 
-    // Ensure parent directory exists and prepare CSV file (append if exists)
-    std::filesystem::path outpath(out_csv);
-    if (outpath.has_parent_path()) std::filesystem::create_directories(outpath.parent_path());
-    bool csv_exists = std::ifstream(out_csv).good();
-    std::ofstream csv(out_csv, std::ios::app);
+        // Ensure parent directory exists and prepare CSV file (append if exists)
+        std::filesystem::path outpath(out_csv);
+        if (outpath.has_parent_path()) std::filesystem::create_directories(outpath.parent_path());
+        bool csv_exists = std::ifstream(out_csv).good();
+        std::ofstream csv(out_csv, std::ios::app);
         if (!csv) throw std::runtime_error("failed to open CSV output: " + out_csv);
         if (!csv_exists) {
-            csv << "timestamp,scheme,run,seconds,file_bytes,auth_failed\n";
+            csv << "timestamp,file_label,scheme,run,seconds,file_bytes,auth_failed\n";
         }
 
         struct Scheme { std::string name; std::function<std::tuple<Bytes,Bytes,Bytes>(const Bytes&)> enc; std::function<Bytes(const Bytes&, const Bytes&, const Bytes&)> dec; };
@@ -107,25 +152,35 @@ int main(int argc, char **argv) {
             [&](const Bytes &n,const Bytes &c,const Bytes &t){ return chacha20_poly1305_decrypt(n,c,t,keys.chacha20_poly); }
         });
 
-        for (const auto &scheme : schemes) {
-            std::cout << "Running scheme: " << scheme.name << " (" << repeats << " repeats)\n";
-            for (int r = 1; r <= repeats; ++r) {
-                bool auth_failed = false;
-                auto t0 = std::chrono::steady_clock::now();
-                Bytes nonce, ciphertext, tag;
-                try {
-                    std::tie(nonce, ciphertext, tag) = scheme.enc(plaintext);
-                    Bytes recovered = scheme.dec(nonce, ciphertext, tag);
-                    if (recovered != plaintext) throw std::runtime_error("decrypted != plaintext");
-                } catch (const std::exception &e) {
-                    auth_failed = true;
-                    std::cerr << "Scheme " << scheme.name << " run " << r << " failed: " << e.what() << "\n";
-                }
-                auto t1 = std::chrono::steady_clock::now();
-                double secs = std::chrono::duration_cast<std::chrono::duration<double>>(t1 - t0).count();
+        for (const auto &file : files) {
+            ensure_random_file(file.path, file.size_bytes);
+            std::cout << "Reading input file: " << file.path << "\n";
+            auto plaintext = read_file_bytes(file.path);
+            size_t file_size = plaintext.size();
 
-                csv << now_iso() << "," << scheme.name << "," << r << "," << std::fixed << std::setprecision(6) << secs << "," << file_size << "," << (auth_failed?"True":"False") << "\n";
-                csv.flush();
+            for (const auto &scheme : schemes) {
+                std::cout << "Running scheme: " << scheme.name << " on " << file.label
+                          << " (" << repeats << " repeats)\n";
+                for (int r = 1; r <= repeats; ++r) {
+                    bool auth_failed = false;
+                    auto t0 = std::chrono::steady_clock::now();
+                    Bytes nonce, ciphertext, tag;
+                    try {
+                        std::tie(nonce, ciphertext, tag) = scheme.enc(plaintext);
+                        Bytes recovered = scheme.dec(nonce, ciphertext, tag);
+                        if (recovered != plaintext) throw std::runtime_error("decrypted != plaintext");
+                    } catch (const std::exception &e) {
+                        auth_failed = true;
+                        std::cerr << "Scheme " << scheme.name << " run " << r << " failed: " << e.what() << "\n";
+                    }
+                    auto t1 = std::chrono::steady_clock::now();
+                    double secs = std::chrono::duration_cast<std::chrono::duration<double>>(t1 - t0).count();
+
+                    csv << now_iso() << "," << file.label << "," << scheme.name << "," << r << ",";
+                    csv << std::fixed << std::setprecision(6) << secs;
+                    csv << std::defaultfloat << "," << file_size << "," << (auth_failed?"True":"False") << "\n";
+                    csv.flush();
+                }
             }
         }
 

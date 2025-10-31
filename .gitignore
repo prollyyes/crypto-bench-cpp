@@ -39,7 +39,8 @@ data/*.dat
 
 # Benchmark outputs
 results/*.csv
-results/plots/
+results/plots/*.tex
+results/plots/*.svg
 
 # LaTeX auxiliary files (keep report.pdf tracked)
 *.aux
